@@ -144,13 +144,149 @@ function bestEVForHand(cards, upcard, shoe, hitSoft17, bjPays, depth = 0) {
   return Math.max(standEV, hitEV);
 }
 
+// Build a shoe from the deck count, then remove every card that has been seen.
+// Used by the interactive split player, where the "seen" set already contains the
+// split base cards (they live inside the split hands, not in playerCards).
+function buildShoeFromSeen(rules, seenCards) {
+  const base = buildShoe((rules && rules.numDecks) || 1);
+  if (Array.isArray(seenCards)) {
+    seenCards.forEach(c => { if (isValidRank(c) && base[c] > 0) base[c]--; });
+  }
+  return base;
+}
+
+// Aggregate EV of splitting a pair, expressed per unit of the original bet (covers
+// both resulting hands). `shoe` must already have BOTH pair cards removed — i.e. the
+// same shoe state computeAllEVs works with. By symmetry both split hands have the same
+// expected value, so we evaluate one hand fully and scale by 2.
+function computeSplitEV(splitCard, upcard, shoe, rules) {
+  if (!isValidRank(splitCard) || !isValidRank(upcard) || !shoe) return undefined;
+  const { hitSoft17 = true, bjPays = 1.5, doubleAfterSplit = true } = rules || {};
+  const isAceSplit = splitCard === 'A';
+
+  // Remove the one copy of splitCard that becomes the base card of the hand we evaluate.
+  const shoeAfterFirstCard = { ...shoe, [splitCard]: Math.max(0, (shoe[splitCard] || 0) - 1) };
+  const total = shoeTotal(shoeAfterFirstCard);
+  if (total === 0) return undefined; // SAFETY: can't deal the post-split card
+
+  let splitEV = 0;
+  RANKS.forEach(rank => {
+    const cnt = shoeAfterFirstCard[rank] || 0;
+    if (cnt === 0) return;
+    const p = cnt / total;
+    const hand = [splitCard, rank];
+    const handVal = handValue(hand);
+    const shoe1 = { ...shoeAfterFirstCard, [rank]: cnt - 1 };
+    let handEV;
+    if (isAceSplit) {
+      // Standard rules: split aces receive exactly one card each, no further action.
+      handEV = evStand(handVal, dealerDistribution(upcard, shoe1, hitSoft17), bjPays);
+    } else if (doubleAfterSplit && handVal >= 9 && handVal <= 11) {
+      // DAS allowed: choose the best of full play vs an immediate double.
+      const dasDoubleEV = (() => {
+        const dasTotal = shoeTotal(shoe1);
+        if (dasTotal === 0) return -Infinity;
+        let dev = 0;
+        RANKS.forEach(r2 => {
+          const c2 = shoe1[r2] || 0;
+          if (c2 === 0) return;
+          const p2 = c2 / dasTotal;
+          const dv = handValue([...hand, r2]);
+          const s2 = { ...shoe1, [r2]: c2 - 1 };
+          dev += p2 * (dv > 21 ? -2 : 2 * evStand(dv, dealerDistribution(upcard, s2, hitSoft17), bjPays));
+        });
+        return dev;
+      })();
+      const playEV = bestEVForHand(hand, upcard, shoe1, hitSoft17, bjPays, 0);
+      handEV = Math.max(playEV, dasDoubleEV);
+    } else {
+      handEV = bestEVForHand(hand, upcard, shoe1, hitSoft17, bjPays, 0);
+    }
+    splitEV += p * 2 * handEV;
+  });
+  return splitEV;
+}
+
+// Per-action EVs for ONE hand after a split has actually been dealt. EVs are per unit
+// bet on this single hand. Differences from a normal hand:
+//   • a 2-card 21 here is an ordinary 21, NOT a blackjack (pays 1:1, not bjPays)
+//   • split aces take exactly one card — no hit/double/re-split
+//   • double is only offered when the Double-After-Split rule is on
+//   • re-split is offered when the dealt hand is itself a pair
+// No surrender or insurance after a split.
+function computeSplitHandEVs(handCards, upcard, shoe, rules, opts = {}) {
+  if (!Array.isArray(handCards) || handCards.length < 2) throw new Error('Split hand needs 2 cards');
+  if (!isValidRank(upcard)) throw new Error('Invalid upcard');
+  if (!shoe || typeof shoe !== 'object') throw new Error('Invalid shoe');
+
+  const { hitSoft17 = true, bjPays = 1.5, doubleAfterSplit = true } = rules || {};
+  const { isAceSplit = false } = opts;
+  const dealerDist = dealerDistribution(upcard, shoe, hitSoft17);
+  const pv = handValue(handCards);
+  const pair = isPair(handCards);
+
+  // Busted hand: the only "action" is the forced loss of one unit.
+  if (pv > 21) return { stand: -1, optimal: 'stand', optimalEV: -1, dealerDist };
+
+  const ev = {};
+
+  // STAND — always available. Post-split 21 is a plain 21 (isPlayerBJ = false).
+  ev.stand = evStand(pv, dealerDist, bjPays, false);
+
+  // Split aces are frozen after their single card; only standing remains.
+  if (!isAceSplit && pv < 21) {
+    const total = shoeTotal(shoe);
+    if (total > 0) { // SAFETY: only draw if the shoe has cards
+      // HIT — one card then optimal continuation
+      let hitEV = 0;
+      RANKS.forEach(rank => {
+        const cnt = shoe[rank] || 0;
+        if (cnt === 0) return;
+        const p = cnt / total;
+        const newCards = [...handCards, rank];
+        const newVal = handValue(newCards);
+        const newShoe = { ...shoe, [rank]: cnt - 1 };
+        hitEV += p * (newVal > 21 ? -1 : bestEVForHand(newCards, upcard, newShoe, hitSoft17, bjPays, 1));
+      });
+      ev.hit = hitEV;
+
+      // DOUBLE — first two cards only, and only if DAS is allowed
+      if (handCards.length === 2 && doubleAfterSplit) {
+        let doubleEV = 0;
+        RANKS.forEach(rank => {
+          const cnt = shoe[rank] || 0;
+          if (cnt === 0) return;
+          const p = cnt / total;
+          const newVal = handValue([...handCards, rank]);
+          const newShoe = { ...shoe, [rank]: cnt - 1 };
+          doubleEV += p * (newVal > 21 ? -2 : 2 * evStand(newVal, dealerDistribution(upcard, newShoe, hitSoft17), bjPays));
+        });
+        ev.double = doubleEV;
+      }
+
+      // RE-SPLIT — when the dealt hand is itself a pair. `shoe` already has both of
+      // this hand's cards removed, which is exactly what computeSplitEV expects.
+      if (pair && handCards.length === 2) {
+        const reSplitEV = computeSplitEV(handCards[0], upcard, shoe, rules);
+        if (reSplitEV !== undefined) ev.split = reSplitEV;
+      }
+    }
+  }
+
+  const actionKeys = ['stand', 'hit', 'double', 'split'];
+  const available = actionKeys.filter(k => ev[k] !== undefined && isFinite(ev[k]));
+  const optimal = available.reduce((best, k) => ev[k] > ev[best] ? k : best, available[0]);
+
+  return { ...ev, optimal, optimalEV: ev[optimal], dealerDist };
+}
+
 function computeAllEVs(playerCards, upcard, shoe, rules) {
   // SAFETY: validate all inputs before computing
   if (!Array.isArray(playerCards) || playerCards.length < 2) throw new Error('Need at least 2 player cards');
   if (!isValidRank(upcard)) throw new Error('Invalid upcard');
   if (!shoe || typeof shoe !== 'object') throw new Error('Invalid shoe');
 
-  const { hitSoft17 = true, surrenderAllowed = true, bjPays = 1.5, numDecks = 6, doubleAfterSplit = true } = rules || {};
+  const { hitSoft17 = true, surrenderAllowed = true, bjPays = 1.5, numDecks = 6 } = rules || {};
   const dealerDist = dealerDistribution(upcard, shoe, hitSoft17);
 
   const pv = handValue(playerCards);
@@ -198,54 +334,11 @@ function computeAllEVs(playerCards, upcard, shoe, rules) {
     }
   }
 
-  // SPLIT
-  // The shoe passed in already has both split cards removed (they're in playerCards).
-  // We need to remove one split card from the shoe (it becomes the first card of hand A),
-  // then draw a second card from that reduced shoe for each split hand.
+  // SPLIT — delegated to computeSplitEV. The shoe passed in already has both pair cards
+  // removed (they're in playerCards), which is exactly what computeSplitEV expects.
   if (pair && playerCards.length === 2) {
-    const splitCard = playerCards[0];
-    const isAceSplit = splitCard === 'A';
-    // Remove the one copy of splitCard that forms hand A's base card
-    const shoeAfterFirstCard = { ...shoe, [splitCard]: Math.max(0, (shoe[splitCard] || 0) - 1) };
-    const total = shoeTotal(shoeAfterFirstCard);
-    if (total > 0) { // SAFETY
-      let splitEV = 0;
-      RANKS.forEach(rank => {
-        const cnt = shoeAfterFirstCard[rank] || 0;
-        if (cnt === 0) return;
-        const p = cnt / total;
-        const hand = [splitCard, rank];
-        const handVal = handValue(hand);
-        const shoe1 = { ...shoeAfterFirstCard, [rank]: cnt - 1 };
-        let handEV;
-        if (isAceSplit) {
-          // Standard rules: split aces receive exactly one card each, no further action
-          handEV = evStand(handVal, dealerDistribution(upcard, shoe1, hitSoft17), bjPays);
-        } else if (doubleAfterSplit && handVal >= 9 && handVal <= 11) {
-          // DAS allowed: choose best of full play vs immediate double
-          const dasDoubleEV = (() => {
-            const dasTotal = shoeTotal(shoe1);
-            if (dasTotal === 0) return -Infinity;
-            let dev = 0;
-            RANKS.forEach(r2 => {
-              const c2 = shoe1[r2] || 0;
-              if (c2 === 0) return;
-              const p2 = c2 / dasTotal;
-              const dv = handValue([...hand, r2]);
-              const s2 = { ...shoe1, [r2]: c2 - 1 };
-              dev += p2 * (dv > 21 ? -2 : 2 * evStand(dv, dealerDistribution(upcard, s2, hitSoft17), bjPays));
-            });
-            return dev;
-          })();
-          const playEV = bestEVForHand(hand, upcard, shoe1, hitSoft17, bjPays, 0);
-          handEV = Math.max(playEV, dasDoubleEV);
-        } else {
-          handEV = bestEVForHand(hand, upcard, shoe1, hitSoft17, bjPays, 0);
-        }
-        splitEV += p * 2 * handEV;
-      });
-      evResults.split = splitEV;
-    }
+    const splitEV = computeSplitEV(playerCards[0], upcard, shoe, rules);
+    if (splitEV !== undefined) evResults.split = splitEV;
   }
 
   // SURRENDER
@@ -282,15 +375,23 @@ function computeAllEVs(playerCards, upcard, shoe, rules) {
   };
 }
 
-function computeTrueCount(shoe, numDecks) {
-  if (!shoe) return 0;
+// Hi-Lo running count, true count, and decks remaining for the live shoe.
+// Running count = (low cards 2-6 seen) − (high cards 10-A seen); true count divides
+// by decks remaining. A card is "seen" when it's missing from the full shoe.
+function computeCounts(shoe, numDecks) {
+  if (!shoe) return { running: 0, trueCount: 0, decksRemaining: 0 };
   const remaining = shoeTotal(shoe);
   const decksRemaining = remaining / 52;
-  if (decksRemaining <= 0) return 0; // SAFETY: avoid division by zero
   let rc = 0;
   ['2','3','4','5','6'].forEach(r => { rc += (numDecks * 4 - (shoe[r] || 0)); });
   ['10','J','Q','K','A'].forEach(r => { rc -= (numDecks * 4 - (shoe[r] || 0)); });
-  return rc / decksRemaining;
+  // SAFETY: avoid division by zero on an empty shoe
+  const trueCount = decksRemaining > 0 ? rc / decksRemaining : 0;
+  return { running: rc, trueCount, decksRemaining };
+}
+
+function computeTrueCount(shoe, numDecks) {
+  return computeCounts(shoe, numDecks).trueCount;
 }
 
 function basicStrategyAction(playerCards, upcard, surrenderAllowed = true) {
@@ -451,6 +552,9 @@ function SimulatorApp() {
   const [isCalculating, setIsCalculating] = useState(false);
   const [calcError, setCalcError] = useState(null);
   const [activeTab, setActiveTab] = useState('simulator');
+  // Interactive split play-out. `null` when inactive; otherwise [[handA cards],[handB cards]].
+  const [splitHands, setSplitHands] = useState(null);
+  const [activeHand, setActiveHand] = useState(0);
 
   const dealerUpcard = dealerCards[0] || null;
   const optimalIsStand = results && results.optimal === 'stand';
@@ -498,12 +602,18 @@ function SimulatorApp() {
     return () => clearTimeout(timer);
   }, [playerCards, dealerCards, dealerUpcard, removedCards, rules, getShoe]);
 
+  // Changing the player's pair invalidates an in-progress split play-out. SplitPlay reads
+  // the rules / dealer / seen cards live, so only the player hand needs to force an exit.
+  const exitSplit = useCallback(() => { setSplitHands(null); setActiveHand(0); }, []);
+  const clearPlayer = useCallback(() => { setPlayerCards([]); exitSplit(); }, [exitSplit]);
+  const removePlayerCard = useCallback((i) => { setPlayerCards(p => p.filter((_, j) => j !== i)); exitSplit(); }, [exitSplit]);
+
   const addCard = useCallback((to, rank) => {
     if (!isValidRank(rank)) return; // SAFETY: reject invalid ranks
-    if (to === 'player') setPlayerCards(p => p.length < 8 ? [...p, rank] : p);
+    if (to === 'player') { setPlayerCards(p => p.length < 8 ? [...p, rank] : p); exitSplit(); }
     else if (to === 'dealer') setDealerCards(p => [...p, rank]);
     else if (to === 'removed') setRemovedCards(p => [...p, rank]);
-  }, []);
+  }, [exitSplit]);
 
   const resetAll = useCallback(() => {
     setPlayerCards([]);
@@ -512,11 +622,27 @@ function SimulatorApp() {
     setResults(null);
     setCalcError(null);
     setIsCalculating(false);
+    setSplitHands(null);
+    setActiveHand(0);
+  }, []);
+
+  const enterSplit = useCallback(() => {
+    const pc = stateRef.current.playerCards;
+    if (!isPair(pc)) return; // SAFETY: only splittable from a pair
+    setSplitHands([[pc[0]], [pc[1]]]);
+    setActiveHand(0);
   }, []);
 
   const pv = playerCards.length > 0 ? handValue(playerCards) : null;
   const soft = playerCards.length > 0 ? isSoft(playerCards) : false;
   const tc = results && isFinite(results.trueCount) ? results.trueCount : 0;
+
+  // Live Hi-Lo count from every visible card — independent of whether a full hand has
+  // been entered, so the meter is always populated. Same basis as getShoe(), so it
+  // agrees with the true count shown in the results banner.
+  const liveShoe = buildShoeFromSeen(rules, [...playerCards, ...dealerCards, ...removedCards]);
+  const liveCounts = computeCounts(liveShoe, rules.numDecks);
+  const cardsSeen = rules.numDecks * 52 - shoeTotal(liveShoe);
 
   const actionOrder = ['stand','hit','double','split','surrender','insurance'];
   const evEntries = results
@@ -560,6 +686,14 @@ function SimulatorApp() {
             }}>{label}</button>
           ))}
         </div>
+
+        {/* Live true-count meter — always visible across every tab */}
+        <TrueCountMeter
+          running={liveCounts.running}
+          trueCount={liveCounts.trueCount}
+          decksRemaining={liveCounts.decksRemaining}
+          cardsSeen={cardsSeen}
+        />
 
         {activeTab === 'simulator' && (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
@@ -639,10 +773,10 @@ function SimulatorApp() {
                 <div style={{ marginBottom: '10px' }}>
                   <div style={{ fontSize: '10px', letterSpacing: '2px', color: '#4a7a4a', ...monoSm, marginBottom: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <span>YOUR HAND {pv !== null ? `· ${soft ? 'Soft ' : ''}${pv}` : ''}</span>
-                    {playerCards.length > 0 && <button onClick={() => setPlayerCards([])} style={{ background: 'none', border: 'none', color: '#4a7a4a', cursor: 'pointer', fontSize: '10px', ...monoSm }}>CLEAR</button>}
+                    {playerCards.length > 0 && <button onClick={clearPlayer} style={{ background: 'none', border: 'none', color: '#4a7a4a', cursor: 'pointer', fontSize: '10px', ...monoSm }}>CLEAR</button>}
                   </div>
                   <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', minHeight: '36px', background: '#0a180a', borderRadius: '6px', padding: '6px', border: '1px solid #162616', alignItems: 'center' }}>
-                    {playerCards.map((c, i) => <CardChip key={i} rank={c} onRemove={() => setPlayerCards(p => p.filter((_, j) => j !== i))} />)}
+                    {playerCards.map((c, i) => <CardChip key={i} rank={c} onRemove={() => removePlayerCard(i)} />)}
                     {playerCards.length === 0 && <span style={{ fontSize: '11px', color: '#2a4a2a', ...monoSm }}>Click ranks above to add cards</span>}
                   </div>
                   {playerCards.length > 0 && isBust(playerCards) && (
@@ -695,20 +829,33 @@ function SimulatorApp() {
 
             {/* RIGHT — Results */}
             <div>
-              {isCalculating && (
+              {splitHands && (
+                <SplitPlay
+                  splitHands={splitHands}
+                  setSplitHands={setSplitHands}
+                  activeHand={activeHand}
+                  setActiveHand={setActiveHand}
+                  dealerCards={dealerCards}
+                  removedCards={removedCards}
+                  rules={rules}
+                  onExit={() => { setSplitHands(null); setActiveHand(0); }}
+                />
+              )}
+
+              {!splitHands && isCalculating && (
                 <div style={{ ...panelStyle, textAlign: 'center', color: '#4a7a4a', fontSize: '12px', ...monoSm }}>
                   Computing probability tree...
                 </div>
               )}
 
-              {calcError && !isCalculating && (
+              {!splitHands && calcError && !isCalculating && (
                 <div style={{ ...panelStyle, color: '#f87171', fontSize: '12px', ...monoSm }}>
                   <div style={{ marginBottom: '6px', fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase' }}>Calculation Error</div>
                   {calcError}
                 </div>
               )}
 
-              {results && !isCalculating && !calcError && (
+              {!splitHands && results && !isCalculating && !calcError && (
                 <div>
                   {/* Optimal action banner */}
                   <div style={{ background: 'linear-gradient(135deg, #0d2a0d, #1a3a1a)', border: '1px solid #f0c04033', borderRadius: '12px', padding: '20px', marginBottom: '16px', boxShadow: '0 0 30px rgba(240,192,64,0.08)', position: 'relative', overflow: 'hidden' }}>
@@ -732,6 +879,16 @@ function SimulatorApp() {
                         Shoe Used: <strong style={{ color: '#c8e6c8' }}>{(results.deckPenetration || 0).toFixed(0)}%</strong>
                       </span>
                     </div>
+                    {results.optimal === 'split' && (
+                      <button onClick={enterSplit} style={{
+                        marginTop: '16px', width: '100%', background: '#c084fc1a',
+                        border: '1px solid #c084fc', color: '#d8b4fe', borderRadius: '8px',
+                        padding: '9px', fontSize: '11px', letterSpacing: '2px', textTransform: 'uppercase',
+                        ...monoSm, cursor: 'pointer', fontWeight: '700'
+                      }}>
+                        ▶ Play out split hands
+                      </button>
+                    )}
                   </div>
 
                   {/* EV bars */}
@@ -776,7 +933,7 @@ function SimulatorApp() {
                 </div>
               )}
 
-              {!results && !isCalculating && !calcError && (
+              {!splitHands && !results && !isCalculating && !calcError && (
                 <div style={{ background: 'rgba(10,25,10,0.6)', border: '1px dashed #1e3e1e', borderRadius: '12px', padding: '40px 20px', textAlign: 'center', color: '#2a4a2a', ...monoSm, fontSize: '13px' }}>
                   <div style={{ fontSize: '32px', marginBottom: '12px', opacity: 0.3 }}>♠ ♥ ♦ ♣</div>
                   Add your two cards and the dealer upcard<br />to compute optimal strategy &amp; EV
@@ -799,6 +956,186 @@ export default function App() {
     <ErrorBoundary>
       <SimulatorApp />
     </ErrorBoundary>
+  );
+}
+
+// Always-on Hi-Lo count readout. Shows the true count prominently, with the running
+// count, decks remaining, and cards seen as supporting context.
+function TrueCountMeter({ running, trueCount, decksRemaining, cardsSeen }) {
+  const mono = { fontFamily: "'Courier Prime',monospace" };
+  const tc = isFinite(trueCount) ? trueCount : 0;
+  const rc = isFinite(running) ? running : 0;
+  // Color by player advantage: higher counts favor the player.
+  const color = tc >= 2 ? '#4ade80' : tc >= 1 ? '#a3e635' : tc <= -2 ? '#f87171' : tc < 0 ? '#fb923c' : '#fbbf24';
+  const verdict = tc >= 1 ? 'Player edge' : tc <= -1 ? 'House edge' : 'Neutral';
+
+  const stat = (label, value) => (
+    <div key={label} style={{ textAlign: 'right' }}>
+      <div style={{ fontSize: '9px', letterSpacing: '2px', textTransform: 'uppercase', color: '#3a5a3a', ...mono }}>{label}</div>
+      <div style={{ fontSize: '15px', color: '#c8e6c8', fontWeight: '700', ...mono }}>{value}</div>
+    </div>
+  );
+
+  return (
+    <div style={{
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', flexWrap: 'wrap',
+      background: 'linear-gradient(135deg, #0a1a0a, #0d250d)', border: `1px solid ${color}33`,
+      borderRadius: '12px', padding: '14px 20px', marginBottom: '24px', boxShadow: `0 0 24px ${color}11`
+    }}>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: '12px' }}>
+        <span style={{ fontSize: '10px', letterSpacing: '3px', textTransform: 'uppercase', color: '#4a7a4a', ...mono }}>True Count</span>
+        <span style={{ fontSize: '34px', fontWeight: '700', lineHeight: 1, color, textShadow: `0 0 16px ${color}55`, ...mono }}>
+          {tc > 0 ? '+' : ''}{tc.toFixed(1)}
+        </span>
+        <span style={{ fontSize: '11px', color, ...mono }}>{verdict}</span>
+      </div>
+      <div style={{ display: 'flex', gap: '18px', flexWrap: 'wrap' }}>
+        {stat('Running', `${rc > 0 ? '+' : ''}${rc}`)}
+        {stat('Decks Left', (isFinite(decksRemaining) ? decksRemaining : 0).toFixed(1))}
+        {stat('Cards Seen', String(Math.max(0, Math.round(cardsSeen || 0))))}
+      </div>
+    </div>
+  );
+}
+
+// Interactive play-out of a split. Each of the two hands is dealt and scored
+// independently via computeSplitHandEVs against the live shoe.
+function SplitPlay({ splitHands, setSplitHands, activeHand, setActiveHand, dealerCards, removedCards, rules, onExit }) {
+  const monoSm = { fontFamily: "'Courier Prime',monospace" };
+  const panelStyle = {
+    background: 'rgba(10,25,10,0.8)', border: '1px solid #1e3e1e',
+    borderRadius: '12px', padding: '20px', marginBottom: '16px',
+    boxShadow: '0 4px 24px rgba(0,0,0,0.4)'
+  };
+  const labelStyle10 = { fontSize: '10px', letterSpacing: '3px', color: '#4a7a4a', textTransform: 'uppercase', ...monoSm, marginBottom: '16px' };
+
+  const upcard = dealerCards[0] || null;
+  const isAceSplit = splitHands[0] && splitHands[0][0] === 'A';
+  const maxPerHand = isAceSplit ? 2 : 8;
+
+  // The shoe excludes the dealer cards, any seen cards, and every card dealt to either
+  // split hand (the pair's base cards live inside splitHands, not in playerCards).
+  const shoe = buildShoeFromSeen(rules, [...dealerCards, ...removedCards, ...splitHands.flat()]);
+
+  const dealToActive = (rank) => {
+    if (!isValidRank(rank)) return;
+    setSplitHands(hands => hands.map((h, i) => {
+      if (i !== activeHand) return h;
+      if (h.length >= maxPerHand) return h; // SAFETY: cap (aces get one card only)
+      return [...h, rank];
+    }));
+  };
+
+  const removeFromHand = (handIdx, cardIdx) => {
+    setSplitHands(hands => hands.map((h, i) =>
+      i === handIdx ? h.filter((_, j) => j !== cardIdx) : h
+    ));
+  };
+
+  // Per-hand EVs — only once a hand has its second card. Wrapped like the main effect.
+  const handResults = splitHands.map(h => {
+    if (!upcard || h.length < 2) return null;
+    try { return computeSplitHandEVs(h, upcard, shoe, rules, { isAceSplit }); }
+    catch (e) { return { error: e.message || 'Calculation failed.' }; }
+  });
+
+  const actionOrder = ['stand', 'hit', 'double', 'split'];
+  const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+
+  return (
+    <div>
+      {/* Header */}
+      <div style={{ ...panelStyle, marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <div style={{ fontSize: '10px', letterSpacing: '3px', color: '#c084fc', textTransform: 'uppercase', ...monoSm }}>Split Play-Out</div>
+          <div style={{ fontSize: '11px', color: '#7aaa7a', ...monoSm, marginTop: '4px' }}>
+            Dealer shows <strong style={{ color: '#c8e6c8' }}>{upcard || '—'}</strong>
+            {isAceSplit && ' · split aces take one card each'}
+          </div>
+        </div>
+        <button onClick={onExit} style={{
+          background: 'none', border: '1px solid #2a3a2a', color: '#7aaa7a', borderRadius: '6px',
+          padding: '6px 12px', fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', ...monoSm, cursor: 'pointer'
+        }}>← Back</button>
+      </div>
+
+      {/* Rank pad — deals to the active hand */}
+      <div style={{ ...panelStyle }}>
+        <div style={{ fontSize: '10px', letterSpacing: '2px', color: '#4a7a4a', ...monoSm, marginBottom: '10px' }}>
+          DEALING TO <span style={{ color: '#c084fc', fontWeight: '700' }}>HAND {activeHand + 1}</span> — click a rank
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7,1fr)', gap: '4px' }}>
+          {RANKS.map(rank => (
+            <button key={rank}
+              style={{ padding: '6px 2px', fontSize: '12px', ...monoSm, fontWeight: '700', background: '#0d1a0d', border: '1px solid #2a4a2a', color: '#b8e0b8', borderRadius: '5px', cursor: 'pointer', transition: 'all 0.15s' }}
+              onMouseOver={e => e.currentTarget.style.background = '#1a3a1a'}
+              onMouseOut={e => e.currentTarget.style.background = '#0d1a0d'}
+              onClick={() => dealToActive(rank)}>
+              {rank}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* The two hands */}
+      {splitHands.map((hand, idx) => {
+        const isActive = idx === activeHand;
+        const res = handResults[idx];
+        const hv = handValue(hand);
+        const soft = isSoft(hand);
+        const full = hand.length >= maxPerHand;
+        return (
+          <div key={idx} onClick={() => setActiveHand(idx)} style={{
+            ...panelStyle, cursor: 'pointer',
+            border: `1px solid ${isActive ? '#c084fc' : '#1e3e1e'}`,
+            boxShadow: isActive ? '0 0 20px rgba(192,132,252,0.12)' : panelStyle.boxShadow
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+              <span style={{ fontSize: '11px', letterSpacing: '2px', ...monoSm, fontWeight: '700', color: isActive ? '#c084fc' : '#7aaa7a' }}>
+                HAND {idx + 1} {hand.length > 0 ? `· ${soft ? 'Soft ' : ''}${hv}` : ''}
+                {isActive && <span style={{ marginLeft: '8px', fontSize: '9px', color: '#c084fc' }}>● ACTIVE</span>}
+              </span>
+              {full && <span style={{ fontSize: '9px', color: '#4a7a4a', ...monoSm }}>{isAceSplit ? 'ONE CARD' : 'MAX'}</span>}
+            </div>
+
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', minHeight: '36px', background: '#0a180a', borderRadius: '6px', padding: '6px', border: '1px solid #162616', alignItems: 'center', marginBottom: '12px' }}>
+              {hand.map((c, j) => (
+                <CardChip key={j} rank={c} onRemove={(e) => { if (e) e.stopPropagation(); removeFromHand(idx, j); }} />
+              ))}
+            </div>
+
+            {hand.length < 2 && (
+              <div style={{ fontSize: '11px', color: '#fbbf24', ...monoSm }}>
+                {isActive ? 'Deal the second card to this hand →' : 'Select this hand, then deal its second card'}
+              </div>
+            )}
+
+            {res && res.error && (
+              <div style={{ fontSize: '11px', color: '#f87171', ...monoSm }}>{res.error}</div>
+            )}
+
+            {res && !res.error && (
+              <div>
+                <div style={{ fontSize: '11px', ...monoSm, color: '#8ab88a', marginBottom: '12px' }}>
+                  Optimal: <strong style={{ color: '#c084fc' }}>{cap(res.optimal)}</strong>
+                  <span style={{ color: res.optimalEV > 0 ? '#4ade80' : '#f87171', marginLeft: '8px', fontWeight: '700' }}>
+                    {res.optimalEV > 0 ? '+' : ''}{(res.optimalEV * 100).toFixed(2)}%
+                  </span>
+                </div>
+                {actionOrder.filter(a => res[a] !== undefined && isFinite(res[a])).map(a => (
+                  <EVBar key={a} label={a} value={res[a]} optimal={a === res.optimal} color={ACTION_COLORS[a] || '#6a9a6a'} />
+                ))}
+                {isAceSplit && <div style={{ fontSize: '10px', color: '#4a7a4a', ...monoSm, marginTop: '4px' }}>Split aces are frozen after one card.</div>}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      <div style={{ ...labelStyle10, marginBottom: 0, textAlign: 'center', color: '#3a5a3a' }}>
+        EVs are per unit bet on each hand
+      </div>
+    </div>
   );
 }
 
